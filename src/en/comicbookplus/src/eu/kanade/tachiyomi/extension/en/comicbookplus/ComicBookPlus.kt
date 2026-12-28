@@ -18,6 +18,8 @@ import keiyoushi.utils.tryParseDate
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -30,11 +32,13 @@ import java.util.Locale
 /**
  * Two kinds of entries, told apart by SManga.url:
  *  - "cid=<id>"  : a title/series page; its issue rows become chapters.
- *  - "dlid=<id>" : a single book (from the flat Insite lists); one chapter.
+ *  - "dlid=<id>" : a standalone book; one chapter.
  * SChapter.url is always the book's dlid.
  */
 @Source
 abstract class ComicBookPlus : KeiSource() {
+
+    private val limiter = Semaphore(6)
 
     override suspend fun getPopularMangaList(page: Int): MangasPage = feedPage("mostviewed", page)
 
@@ -56,49 +60,87 @@ abstract class ComicBookPlus : KeiSource() {
 
         val words = query.lowercase().split(' ').filter { it.isNotEmpty() }
         val matches = titles.filter { manga -> words.all { manga.title.lowercase().contains(it) } }
-        return paginate(matches, page)
+        return withCovers(paginate(matches, page))
     }
 
     // Flat book lists (latest, most viewed, ...): 50 books per page, page index is 0-based.
+    // Each book is resolved to the series it belongs to, so the app shows series, not single issues.
     private suspend fun feedPage(slug: String, page: Int): MangasPage {
         val document = client.get("$baseUrl/?cbplus=${slug}_l_s_${page - 1}", Fetch.DOCUMENT).asJsoup()
         val books = document.select("a > img[alt^='Cover For ']").mapNotNull { img ->
-            val id = DLID.find(img.parent()!!.attr("href"))?.groupValues?.get(1) ?: return@mapNotNull null
-            SManga(
-                url = "dlid=$id",
-                title = img.attr("alt").removePrefix("Cover For "),
-                thumbnailUrl = img.absUrl("src"),
-            )
+            val id = DLID.find(img.parent()?.attr("href").orEmpty())?.groupValues?.get(1) ?: return@mapNotNull null
+            Triple(id, img.attr("alt").removePrefix("Cover For "), img.absUrl("src"))
+        }.distinctBy { it.first }
+
+        val entries = coroutineScope {
+            books.map { (id, title, thumbnail) ->
+                async {
+                    limiter.withPermit {
+                        runCatching { resolveBook(id, title) }.getOrNull()
+                            ?: SManga(url = "dlid=$id", title = title, thumbnailUrl = thumbnail)
+                    }
+                }
+            }.awaitAll()
         }.distinctBy { it.url }
 
         // The page <title> ends with e.g. "1 of 30"
         val position = PAGE_OF.find(document.title())
         val hasNext = position != null && position.groupValues[1].toInt() < position.groupValues[2].toInt()
-        return MangasPage(books, hasNext)
+        return MangasPage(entries, hasNext)
     }
 
-    // Section pages (Comic Books, Pulp Magazines, ...) show one block per publisher/group.
-    // Each block lists its titles as "Name (count)" links, so one request yields every title.
+    // A book page names the series it belongs to in its "Title" row. A book filed straight under a
+    // section (one-offs) links to the section itself, so it stays a standalone entry.
+    private suspend fun resolveBook(id: String, listTitle: String): SManga {
+        val document = client.get("$baseUrl/?dlid=$id", Fetch.DOCUMENT).asJsoup()
+        val cover = document.meta("og:image")
+        val link = seriesLink(document)
+        val cid = link?.let { CID.find(it.attr("href"))?.groupValues?.get(1) }
+        return if (link == null || cid == null || SECTIONS.any { it.second == cid }) {
+            SManga(url = "dlid=$id", title = listTitle, thumbnailUrl = cover)
+        } else {
+            SManga(url = "cid=$cid", title = link.text().ifBlank { listTitle }, thumbnailUrl = cover)
+        }
+    }
+
+    private fun seriesLink(document: Document): Element? {
+        val cell = document.select("td, th").firstOrNull { it.text().trim() == "Title" }
+            ?.parent()?.selectFirst("a[href*='cid=']")
+        if (cell != null) return cell
+        return document.select("li").firstOrNull { it.text().startsWith("Title ") }
+            ?.selectFirst("a[href*='cid=']")
+    }
+
+    // Section pages (Comic Books, Pulp Magazines, ...) show one block per group. Each block lists its
+    // titles as "Name (count)" links; a block without any is itself a title.
     private suspend fun sectionTitles(cid: String): List<SManga> {
         val document = client.get("$baseUrl/?cid=$cid", Fetch.DOCUMENT).asJsoup()
         return document.select("a[href*='cid='] > img[alt^='Thumbnail for ']").flatMap { img ->
-            val block = img.closest("table") ?: return@flatMap emptyList()
+            val block = blockOf(img)
             val blockName = img.attr("alt").removePrefix("Thumbnail for ")
             val thumbnail = img.absUrl("src")
             val titleLinks = block.select("a[href*='cid=']").filter { COUNT_SUFFIX.containsMatchIn(it.text()) }
 
-            if (titleLinks.isEmpty()) {
-                listOfNotNull(titleEntry(img.parent()!!.attr("href"), blockName, thumbnail))
-            } else {
-                titleLinks.mapNotNull { link ->
-                    val name = link.text().replace(COUNT_SUFFIX, "")
-                    titleEntry(link.attr("href"), if (name == "One Shots") "$blockName One Shots" else name, thumbnail)
-                }
+            val own = listOfNotNull(titleEntry(img.parent()?.attr("href").orEmpty(), blockName, thumbnail))
+            val subTitles = titleLinks.mapNotNull { link ->
+                val name = link.text().replace(COUNT_SUFFIX, "")
+                titleEntry(link.attr("href"), if (name == "One Shots") "$blockName One Shots" else name, null)
             }
+            own + subTitles
         }.distinctBy { it.url }
     }
 
-    private fun titleEntry(href: String, name: String, thumbnail: String): SManga? {
+    // Smallest ancestor of a block's thumbnail that still holds only that one block.
+    private fun blockOf(img: Element): Element {
+        var block: Element = img
+        while (true) {
+            val parent = block.parent() ?: return block
+            if (parent.select("img[alt^='Thumbnail for ']").size > 1) return block
+            block = parent
+        }
+    }
+
+    private fun titleEntry(href: String, name: String, thumbnail: String?): SManga? {
         val id = CID.find(href)?.groupValues?.get(1) ?: return null
         return SManga(url = "cid=$id", title = name, thumbnailUrl = thumbnail)
     }
@@ -106,6 +148,23 @@ abstract class ComicBookPlus : KeiSource() {
     private fun paginate(list: List<SManga>, page: Int): MangasPage {
         val from = (page - 1) * PAGE_SIZE
         return MangasPage(list.drop(from).take(PAGE_SIZE), list.size > from + PAGE_SIZE)
+    }
+
+    // Section pages only carry group artwork, so each title on the page fetches its own cover.
+    private suspend fun withCovers(result: MangasPage): MangasPage {
+        coroutineScope {
+            result.mangas.map { manga ->
+                async {
+                    limiter.withPermit {
+                        runCatching {
+                            val document = client.get("$baseUrl/?${manga.url}", Fetch.DOCUMENT).asJsoup()
+                            document.meta("og:image")?.let { manga.thumbnailUrl = it }
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+        return result
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
@@ -116,7 +175,7 @@ abstract class ComicBookPlus : KeiSource() {
         return SManga(
             url = mangaUrl,
             title = parseTitle(document).first,
-            thumbnailUrl = document.selectFirst("meta[property=og:image]")?.attr("content"),
+            thumbnailUrl = document.meta("og:image"),
         )
     }
 
@@ -133,13 +192,13 @@ abstract class ComicBookPlus : KeiSource() {
 
     private fun bookUpdate(manga: SManga, document: Document): SMangaUpdate {
         // e.g. "This book has 198 pages and was uploaded by X on June 28, 2014. ..."
-        val blurb = document.selectFirst("meta[name=description]")?.attr("content").orEmpty()
+        val blurb = document.meta("description").orEmpty()
         val details = SManga(
             url = manga.url,
             title = manga.title,
-            thumbnailUrl = document.selectFirst("meta[property=og:image]")?.attr("content"),
+            thumbnailUrl = document.meta("og:image"),
             author = parseTitle(document).second?.takeIf { it != "Unknown" },
-            description = blurb,
+            description = blurb.ifEmpty { null },
             status = SManga.Status.COMPLETED,
             updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE,
         )
@@ -162,11 +221,14 @@ abstract class ComicBookPlus : KeiSource() {
         val details = SManga(
             url = manga.url,
             title = manga.title,
-            thumbnailUrl = document.selectFirst("meta[property=og:image]")?.attr("content"),
+            thumbnailUrl = document.meta("og:image"),
             author = publisher,
             genres = document.labeled("Categories:")?.select("a")?.map { it.text() }.orEmpty(),
-            description = listOfNotNull(about, history?.text()?.let { "Publication history: $it" })
-                .joinToString("\n\n").ifEmpty { null },
+            description = listOfNotNull(
+                about,
+                document.meta("description"),
+                history?.text()?.let { "Publication history: $it" },
+            ).joinToString("\n\n").ifEmpty { null },
         )
         return SMangaUpdate(details, issueChapters(document))
     }
@@ -196,9 +258,14 @@ abstract class ComicBookPlus : KeiSource() {
     // (…/<hash>/largethumb.jpg) and the cover is 0.jpg, so pages are 0-indexed.
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val document = client.get("$baseUrl/?dlid=${chapter.url}", Fetch.DOCUMENT).asJsoup()
-        val base = document.selectFirst("meta[property=og:image]")!!.attr("content").substringBeforeLast('/')
-        val blurb = document.selectFirst("meta[name=description]")!!.attr("content")
-        val count = PAGE_COUNT.find(blurb)!!.groupValues[1].toInt()
+        val image = document.meta("og:image")
+            ?: document.selectFirst("img[src*='/viewer/']")?.absUrl("src")
+            ?: error("Could not find the page images for this book")
+        val base = image.substringBeforeLast('/')
+        val blurb = document.meta("description").orEmpty()
+        val count = PAGE_COUNT.find(blurb)?.groupValues?.get(1)?.toInt()
+            ?: PAGE_OF_BOOK.findAll(document.text()).maxOfOrNull { it.groupValues[2].toInt() }
+            ?: error("Could not find the page count for this book")
         return List(count) { Page(it, imageUrl = "$base/$it.jpg") }
     }
 
@@ -216,14 +283,17 @@ abstract class ComicBookPlus : KeiSource() {
 
     // "Title (Publisher) - Comic Book Plus" -> (Title, Publisher?)
     private fun parseTitle(document: Document): Pair<String, String?> {
-        val raw = document.selectFirst("meta[property=og:title]")!!.attr("content")
-        val match = TITLE.matchEntire(raw)!!
+        val raw = document.meta("og:title") ?: document.title()
+        val match = TITLE.matchEntire(raw) ?: return raw.removeSuffix(" - Comic Book Plus") to null
         return match.groupValues[1] to match.groupValues[2].ifEmpty { null }
     }
 
+    private fun Document.meta(key: String): String? =
+        selectFirst("meta[property=$key], meta[name=$key]")?.attr("content")?.takeIf { it.isNotBlank() }
+
     // Value cell that follows a "Label:" cell in the info table.
     private fun Document.labeled(label: String): Element? =
-        select("td, th").firstOrNull { it.text() == label }?.nextElementSibling()
+        select("td, th").firstOrNull { it.text().trim() == label }?.nextElementSibling()
 
     companion object {
         private const val PAGE_SIZE = 30
@@ -231,9 +301,10 @@ abstract class ComicBookPlus : KeiSource() {
         private val CID = Regex("""cid=(\d+)""")
         private val DLID = Regex("""dlid=(\d+)""")
         private val PAGE_OF = Regex("""(\d+) of (\d+)\s*$""")
+        private val PAGE_OF_BOOK = Regex("""(\d+) of (\d+)""")
         private val COUNT_SUFFIX = Regex("""\s*\(\d+\)$""")
-        private val PAGES_SUFFIX = Regex("""\s\d+ pages$""")
-        private val PAGE_COUNT = Regex("""(\d+) pages""")
+        private val PAGES_SUFFIX = Regex("""\s\d+ pages?$""")
+        private val PAGE_COUNT = Regex("""(\d+) pages?""")
         private val UPLOADED = Regex("""uploaded by .+? on (\w+ \d{1,2}, \d{4})""")
         private val DATE = Regex("""[A-Z][a-z]{2} \d{1,2}, \d{4}""")
         private val TITLE = Regex("""^(.*?)(?:\s\(([^()]*)\))?\s-\sComic Book Plus$""")
