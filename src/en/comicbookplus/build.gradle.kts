@@ -15,5 +15,3 @@ keiyoushi {
         baseUrl = "https://comicbookplus.com"
     }
 }
- 
-Claude finished the response
