@@ -37,5 +37,3 @@ class SectionFilter : Filter.Select<String>("Section", SECTIONS.map { it.first }
 class ListFilter : Filter.Select<String>("Book list", LISTS.map { it.first }.toTypedArray()) {
     val slug: String get() = LISTS[state].second
 }
- 
-Claude finished the response
