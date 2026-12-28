@@ -246,5 +246,3 @@ abstract class ComicBookPlus : KeiSource() {
         private val utc = ZoneId.of("UTC")
     }
 }
- 
-Claude finished the response
