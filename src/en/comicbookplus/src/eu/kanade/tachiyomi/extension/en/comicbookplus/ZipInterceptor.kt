@@ -13,6 +13,7 @@ import java.io.File
 import java.io.IOException
 import java.net.URLConnection
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 
 /** Serves a page out of a saved download: the page's URL carries the entry name in its fragment. */
@@ -23,7 +24,8 @@ class ZipInterceptor : Interceptor {
         if (name == null || request.url.host != DOWNLOAD_HOST) return chain.proceed(request)
 
         val url = request.url.newBuilder().fragment(null).build()
-        val file = ZipStore.fetch(url) { chain.proceed(request.newBuilder().url(url).build()) }
+        val slow = chain.withReadTimeout(3, TimeUnit.MINUTES).withWriteTimeout(3, TimeUnit.MINUTES)
+        val file = ZipStore.fetch(url) { slow.proceed(request.newBuilder().url(url).build()) }
         val bytes = ZipFile(file).use { zip ->
             val entry = zip.getEntry(name) ?: throw IOException("Page $name is missing from the download")
             zip.getInputStream(entry).use { it.readBytes() }
@@ -64,9 +66,33 @@ object ZipStore {
                 part.sink().buffer().use { it.writeAll(response.body.source()) }
             }
             if (!part.renameTo(file)) throw IOException("Could not save the download")
+            if (!isZip(file)) {
+                val reason = describe(file)
+                file.delete()
+                throw IOException("The download is not a ZIP archive ($reason)")
+            }
             prune(file)
         }
         return file
+    }
+
+    private fun isZip(file: File): Boolean = file.inputStream().use { input ->
+        val head = ByteArray(4)
+        input.read(head) == 4 && head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte()
+    }
+
+    /** A short description of what a saved file actually is, for error messages. */
+    fun describe(file: File): String {
+        val head = file.inputStream().use { input -> ByteArray(200).let { it.copyOf(maxOf(input.read(it), 0)) } }
+        val text = String(head, Charsets.ISO_8859_1)
+        val kind = when {
+            head.size >= 4 && text.startsWith("PK") -> "ZIP"
+            text.startsWith("Rar!") -> "RAR archive"
+            text.startsWith("%PDF") -> "PDF"
+            text.trimStart().startsWith("<") -> "web page: " + text.replace(Regex("\\s+"), " ").take(120)
+            else -> "unknown, starts with " + head.take(8).joinToString(" ") { "%02x".format(it) }
+        }
+        return "$kind, ${file.length()} bytes"
     }
 
     private fun prune(keep: File) {
