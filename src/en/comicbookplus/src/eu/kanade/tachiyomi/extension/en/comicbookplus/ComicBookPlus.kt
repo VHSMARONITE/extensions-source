@@ -32,7 +32,6 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import java.util.zip.ZipFile
 
 /**
  * Two kinds of entries, told apart by SManga.url:
@@ -267,7 +266,8 @@ abstract class ComicBookPlus : KeiSource() {
         .reversed()
 
     // Donor accounts get a download link on every book page. The server sends the whole file, so it is
-    // saved once in the app cache, and each page is then served out of it by ZipInterceptor.
+    // saved once in the app cache. ZIPs are read in place, PDFs are rendered page by page, and other
+    // archives (RAR, 7z, ...) are unpacked once. ZipInterceptor then serves each page.
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
         val links = document.select("a[href*='/dload/']").map { it.absUrl("href") }
@@ -276,31 +276,17 @@ abstract class ComicBookPlus : KeiSource() {
         val url = link.toHttpUrl()
         val slowClient = client.newBuilder().readTimeout(3, TimeUnit.MINUTES).callTimeout(10, TimeUnit.MINUTES).build()
         val file = ZipStore.fetch(url) { runBlocking { slowClient.get(url.toString(), Fetch.NONE) } }
-        val names = try {
-            ZipFile(file).use { zip -> zip.entries().asSequence().filterNot { it.isDirectory }.map { it.name }.toList() }
+        val pages = try {
+            ZipStore.pages(file)
         } catch (e: IOException) {
             val reason = ZipStore.describe(file)
             file.delete()
-            throw IOException("The download is not a valid archive ($reason). Links on page: ${links.size}, used: ${url.queryParameter("t")}.")
+            throw IOException("Could not read the download ($reason): ${e.message}")
         }
-        return names
-            .filter { name -> IMAGE_EXTENSIONS.any { name.lowercase().endsWith(it) } }
-            .sortedWith { a, b -> naturalCompare(a, b) }
-            .mapIndexed { index, name ->
-                Page(index, imageUrl = url.newBuilder().fragment(name).build().toString())
-            }
-    }
-
-    private fun naturalCompare(a: String, b: String): Int {
-        val x = NUMBER_SPLIT.findAll(a.lowercase()).map { it.value }.toList()
-        val y = NUMBER_SPLIT.findAll(b.lowercase()).map { it.value }.toList()
-        for (i in 0 until minOf(x.size, y.size)) {
-            val p = x[i]
-            val q = y[i]
-            val c = if (p[0].isDigit() && q[0].isDigit()) p.toBigInteger().compareTo(q.toBigInteger()) else p.compareTo(q)
-            if (c != 0) return c
+        if (pages.isEmpty()) throw IOException("No images found in the download (${ZipStore.describe(file)})")
+        return pages.mapIndexed { index, name ->
+            Page(index, imageUrl = url.newBuilder().fragment(name).build().toString())
         }
-        return x.size.compareTo(y.size)
     }
 
     override fun getMangaUrl(manga: SManga): String = "$baseUrl/?${manga.url}"
@@ -334,8 +320,6 @@ abstract class ComicBookPlus : KeiSource() {
         private const val FEED_HALF = 25
         private const val STANDALONE = "0"
         private val ISSUE_SUFFIX = Regex("""[\s_-]+(?:v(?:ol)?\.?\s*\d+|no\.?\s*\d+|#?\d+[a-z]?|\d{4}-\d{2}-\d{2})$""", RegexOption.IGNORE_CASE)
-        private val IMAGE_EXTENSIONS = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif")
-        private val NUMBER_SPLIT = Regex("""\d+|\D+""")
 
         private val CID = Regex("""cid=(\d+)""")
         private val DLID = Regex("""dlid=(\d+)""")
