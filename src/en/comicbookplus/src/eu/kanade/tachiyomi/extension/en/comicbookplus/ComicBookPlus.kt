@@ -31,6 +31,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 
 /**
@@ -269,15 +270,18 @@ abstract class ComicBookPlus : KeiSource() {
     // saved once in the app cache, and each page is then served out of it by ZipInterceptor.
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
-        val link = document.selectFirst("a[href*='/dload/']")?.absUrl("href")
+        val links = document.select("a[href*='/dload/']").map { it.absUrl("href") }
+        val link = (links.firstOrNull { "t=zip" in it } ?: links.firstOrNull())
             ?: throw IOException("No download link found. Log in with a donor account: open this source in WebView and sign in.")
         val url = link.toHttpUrl()
-        val file = ZipStore.fetch(url) { runBlocking { client.get(url.toString(), Fetch.NONE) } }
+        val slowClient = client.newBuilder().readTimeout(3, TimeUnit.MINUTES).callTimeout(10, TimeUnit.MINUTES).build()
+        val file = ZipStore.fetch(url) { runBlocking { slowClient.get(url.toString(), Fetch.NONE) } }
         val names = try {
             ZipFile(file).use { zip -> zip.entries().asSequence().filterNot { it.isDirectory }.map { it.name }.toList() }
         } catch (e: IOException) {
+            val reason = ZipStore.describe(file)
             file.delete()
-            throw IOException("The download is not a valid archive. Make sure you are logged in as a donor.")
+            throw IOException("The download is not a valid archive ($reason). Links on page: ${links.size}, used: ${url.queryParameter("t")}.")
         }
         return names
             .filter { name -> IMAGE_EXTENSIONS.any { name.lowercase().endsWith(it) } }
