@@ -15,27 +15,23 @@ import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.source.model.UpdateStrategy
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstance
-import keiyoushi.utils.parseAs
-import keiyoushi.utils.toJsonString
 import keiyoushi.utils.tryParseDate
-import keiyoushi.zip.dataRange
-import keiyoushi.zip.range
-import keiyoushi.zip.zipDirectory
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.serialization.Serializable
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.io.IOException
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.ZipFile
 
 /**
  * Two kinds of entries, told apart by SManga.url:
@@ -73,23 +69,74 @@ abstract class ComicBookPlus : KeiSource() {
         return paginate(matches, page)
     }
 
-    // Flat book lists (latest, most viewed, ...): 50 books per page, page index is 0-based.
-    // One request per screen: books are shown as they are listed, each opening as a single chapter.
+    // Flat book lists (latest, most viewed, ...): 50 books per site page, 0-based. Each app page takes
+    // half of one to keep the number of lookups per screen small.
+    // Books are grouped into their series. The series of a book is found by opening that one book page;
+    // the answer is remembered per series name (also on disk), so each series is looked up only once.
     private suspend fun feedPage(slug: String, page: Int): MangasPage {
-        val document = client.get("$baseUrl/?cbplus=${slug}_l_s_${page - 1}", Fetch.DOCUMENT).asJsoup()
+        val half = (page - 1) % 2
+        val document = client.get("$baseUrl/?cbplus=${slug}_l_s_${(page - 1) / 2}", Fetch.DOCUMENT).asJsoup()
         val books = document.select("a > img[alt^='Cover For ']").mapNotNull { img ->
             val id = DLID.find(img.parent()?.attr("href").orEmpty())?.groupValues?.get(1) ?: return@mapNotNull null
-            SManga(
-                url = "dlid=$id",
-                title = img.attr("alt").removePrefix("Cover For "),
-                thumbnailUrl = img.absUrl("src"),
-            )
-        }.distinctBy { it.url }
+            Triple(id, img.attr("alt").removePrefix("Cover For "), img.absUrl("src"))
+        }.distinctBy { it.first }.drop(half * FEED_HALF).take(FEED_HALF)
+
+        val entries = LinkedHashMap<String, SManga>()
+        for ((id, title, thumbnail) in books) {
+            val series = seriesOf(seriesKey(title), id)
+            val manga = if (series != null) {
+                SManga(url = "cid=${series.first}", title = series.second, thumbnailUrl = thumbnail)
+            } else {
+                SManga(url = "dlid=$id", title = title, thumbnailUrl = thumbnail)
+            }
+            entries.putIfAbsent(manga.url, manga)
+        }
 
         // The page <title> ends with e.g. "1 of 30"
         val position = PAGE_OF.find(document.title())
-        val hasNext = position != null && position.groupValues[1].toInt() < position.groupValues[2].toInt()
-        return MangasPage(books, hasNext)
+        val hasNextSitePage = position != null && position.groupValues[1].toInt() < position.groupValues[2].toInt()
+        return MangasPage(entries.values.toList(), half == 0 || hasNextSitePage)
+    }
+
+    // "Silberpfeil Piccolo 42" -> "silberpfeil piccolo": the title without its issue number.
+    private fun seriesKey(title: String): String {
+        var key = title.trim()
+        while (true) {
+            val stripped = ISSUE_SUFFIX.replace(key, "").trim()
+            if (stripped == key || stripped.isEmpty()) break
+            key = stripped
+        }
+        return key.lowercase()
+    }
+
+    // Series (cid, title) for a book, or null when it is a standalone book or could not be looked up.
+    private suspend fun seriesOf(key: String, bookId: String): Pair<String, String>? {
+        seriesCache[key]?.let { return it.takeIf { cached -> cached.first != STANDALONE } }
+        val document = try {
+            client.get("$baseUrl/?dlid=$bookId", Fetch.DOCUMENT).asJsoup()
+        } catch (_: IOException) {
+            return null
+        }
+        val link = seriesLink(document)
+        val cid = link?.let { CID.find(it.attr("href"))?.groupValues?.get(1) }
+        val result = if (link == null || cid == null || SECTIONS.any { it.second == cid }) {
+            STANDALONE to ""
+        } else {
+            cid to link.text().ifBlank { key }
+        }
+        seriesCache[key] = result
+        ZipStore.saveSeries(seriesCache)
+        return result.takeIf { it.first != STANDALONE }
+    }
+
+    private val seriesCache: ConcurrentHashMap<String, Pair<String, String>> by lazy { ZipStore.loadSeries() }
+
+    private fun seriesLink(document: Document): Element? {
+        val cell = document.select("td, th").firstOrNull { it.text().trim() == "Title" }
+            ?.parent()?.selectFirst("a[href*='cid=']")
+        if (cell != null) return cell
+        return document.select("li").firstOrNull { it.text().startsWith("Title ") }
+            ?.selectFirst("a[href*='cid=']")
     }
 
     // Section pages (Comic Books, Pulp Magazines, ...) show one block per group. Each block lists its
@@ -218,31 +265,26 @@ abstract class ComicBookPlus : KeiSource() {
         }
         .reversed()
 
-    // Donor accounts get a download link on every book page. The CBZ behind it is read in place
-    // with range requests, so only the pages actually viewed are transferred.
+    // Donor accounts get a download link on every book page. The server sends the whole file, so it is
+    // saved once in the app cache, and each page is then served out of it by ZipInterceptor.
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
         val link = document.selectFirst("a[href*='/dload/']")?.absUrl("href")
             ?: throw IOException("No download link found. Log in with a donor account: open this source in WebView and sign in.")
-        val directory = try {
-            client.zipDirectory(link)
+        val url = link.toHttpUrl()
+        val file = ZipStore.fetch(url) { runBlocking { client.get(url.toString(), Fetch.NONE) } }
+        val names = try {
+            ZipFile(file).use { zip -> zip.entries().asSequence().filterNot { it.isDirectory }.map { it.name }.toList() }
         } catch (e: IOException) {
-            throw IOException("Could not read the download (${e.message}). Make sure you are logged in as a donor.")
+            file.delete()
+            throw IOException("The download is not a valid archive. Make sure you are logged in as a donor.")
         }
-        return directory.entries
-            .filter { entry -> IMAGE_EXTENSIONS.any { entry.name.lowercase().endsWith(it) } }
-            .sortedWith { a, b -> naturalCompare(a.name, b.name) }
-            .mapIndexed { index, entry ->
-                val image = ZipImage(entry.name, entry.localHeaderOffset, entry.compressedSize, entry.method, entry.localHeaderAllowance)
-                Page(index, imageUrl = "$link#${image.toJsonString()}")
+        return names
+            .filter { name -> IMAGE_EXTENSIONS.any { name.lowercase().endsWith(it) } }
+            .sortedWith { a, b -> naturalCompare(a, b) }
+            .mapIndexed { index, name ->
+                Page(index, imageUrl = url.newBuilder().fragment(name).build().toString())
             }
-    }
-
-    // Mihon resumes a stopped download with a Range of its own unless the request already has one
-    override fun getImageRequest(page: Page): Request {
-        val request = super.getImageRequest(page)
-        val fragment = request.url.fragment?.takeIf { request.url.host == DOWNLOAD_HOST } ?: return request
-        return request.newBuilder().range(fragment.parseAs<ZipImage>().dataRange()).build()
     }
 
     private fun naturalCompare(a: String, b: String): Int {
@@ -285,6 +327,9 @@ abstract class ComicBookPlus : KeiSource() {
 
     companion object {
         private const val PAGE_SIZE = 30
+        private const val FEED_HALF = 25
+        private const val STANDALONE = "0"
+        private val ISSUE_SUFFIX = Regex("""[\s_-]+(?:v(?:ol)?\.?\s*\d+|no\.?\s*\d+|#?\d+[a-z]?|\d{4}-\d{2}-\d{2})$""", RegexOption.IGNORE_CASE)
         private val IMAGE_EXTENSIONS = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif")
         private val NUMBER_SPLIT = Regex("""\d+|\D+""")
 
@@ -340,15 +385,3 @@ class ListFilter : Filter.Select<String>("Book list", LISTS.map { it.first }.toT
 }
 
 const val DOWNLOAD_HOST = "box01.comicbookplus.com"
-
-// Image page inside a CBZ, carried in the page URL's fragment for ZipInterceptor
-@Serializable
-class ZipImage(
-    val name: String,
-    val offset: Long,
-    val compressedSize: Long,
-    val method: Int,
-    val localHeaderAllowance: Int,
-) {
-    fun dataRange() = dataRange(offset, compressedSize, localHeaderAllowance)
-}
