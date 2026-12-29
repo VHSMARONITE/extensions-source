@@ -244,8 +244,8 @@ object ZipStore {
             head.startsWith("7z") -> "7z archive"
             head.startsWith("%PDF") -> "PDF"
             head.trimStart().startsWith("<") -> "web page: " + head.replace(WHITESPACE, " ").take(120)
-            else -> "unknown, starts with " + head.take(8).joinToString(" ") { "%02x".format(it.code) }
-        }
+            else -> "unknown, starts with " + head.take(8).map { it.code }.joinToString(" ") { "%02x".format(it) 
+            }
         return "$kind, ${file.length()} bytes"
     }
 
