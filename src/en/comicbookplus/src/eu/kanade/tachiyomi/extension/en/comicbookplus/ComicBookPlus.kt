@@ -5,6 +5,7 @@ import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.get
+import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
 import keiyoushi.source.model.MangasPage
 import keiyoushi.source.model.Page
@@ -23,11 +24,14 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Two kinds of entries, told apart by SManga.url:
@@ -38,7 +42,12 @@ import java.util.Locale
 @Source
 abstract class ComicBookPlus : KeiSource() {
 
-    private val limiter = Semaphore(6)
+    // Site pages are limited to 3 requests a second; image hosts are not limited.
+    override fun OkHttpClient.Builder.configureClient() = rateLimit(3) { it.host == baseUrl.toHttpUrl().host }
+
+    private val limiter = Semaphore(3)
+    private val resolved = ConcurrentHashMap<String, SManga>()
+    private val covers = ConcurrentHashMap<String, String>()
 
     override suspend fun getPopularMangaList(page: Int): MangasPage = feedPage("mostviewed", page)
 
@@ -66,17 +75,19 @@ abstract class ComicBookPlus : KeiSource() {
     // Flat book lists (latest, most viewed, ...): 50 books per page, page index is 0-based.
     // Each book is resolved to the series it belongs to, so the app shows series, not single issues.
     private suspend fun feedPage(slug: String, page: Int): MangasPage {
-        val document = client.get("$baseUrl/?cbplus=${slug}_l_s_${page - 1}", Fetch.DOCUMENT).asJsoup()
+        // One site page holds 50 books; each app page takes half of it to keep the request count down.
+        val half = (page - 1) % 2
+        val document = client.get("$baseUrl/?cbplus=${slug}_l_s_${(page - 1) / 2}", Fetch.DOCUMENT).asJsoup()
         val books = document.select("a > img[alt^='Cover For ']").mapNotNull { img ->
             val id = DLID.find(img.parent()?.attr("href").orEmpty())?.groupValues?.get(1) ?: return@mapNotNull null
             Triple(id, img.attr("alt").removePrefix("Cover For "), img.absUrl("src"))
-        }.distinctBy { it.first }
+        }.distinctBy { it.first }.drop(half * FEED_HALF).take(FEED_HALF)
 
         val entries = coroutineScope {
             books.map { (id, title, thumbnail) ->
                 async {
-                    limiter.withPermit {
-                        runCatching { resolveBook(id, title) }.getOrNull()
+                    resolved[id] ?: limiter.withPermit {
+                        runCatching { resolveBook(id, title) }.getOrNull()?.also { resolved[id] = it }
                             ?: SManga(url = "dlid=$id", title = title, thumbnailUrl = thumbnail)
                     }
                 }
@@ -85,8 +96,8 @@ abstract class ComicBookPlus : KeiSource() {
 
         // The page <title> ends with e.g. "1 of 30"
         val position = PAGE_OF.find(document.title())
-        val hasNext = position != null && position.groupValues[1].toInt() < position.groupValues[2].toInt()
-        return MangasPage(entries, hasNext)
+        val hasNextSitePage = position != null && position.groupValues[1].toInt() < position.groupValues[2].toInt()
+        return MangasPage(entries, half == 0 || hasNextSitePage)
     }
 
     // A book page names the series it belongs to in its "Title" row. A book filed straight under a
@@ -155,10 +166,18 @@ abstract class ComicBookPlus : KeiSource() {
         coroutineScope {
             result.mangas.map { manga ->
                 async {
-                    limiter.withPermit {
-                        runCatching {
-                            val document = client.get("$baseUrl/?${manga.url}", Fetch.DOCUMENT).asJsoup()
-                            document.meta("og:image")?.let { manga.thumbnailUrl = it }
+                    val cached = covers[manga.url]
+                    if (cached != null) {
+                        manga.thumbnailUrl = cached
+                    } else {
+                        limiter.withPermit {
+                            runCatching {
+                                val document = client.get("$baseUrl/?${manga.url}", Fetch.DOCUMENT).asJsoup()
+                                document.meta("og:image")?.let {
+                                    covers[manga.url] = it
+                                    manga.thumbnailUrl = it
+                                }
+                            }
                         }
                     }
                 }
@@ -266,8 +285,13 @@ abstract class ComicBookPlus : KeiSource() {
         val count = PAGE_COUNT.find(blurb)?.groupValues?.get(1)?.toInt()
             ?: PAGE_OF_BOOK.findAll(document.text()).maxOfOrNull { it.groupValues[2].toInt() }
             ?: error("Could not find the page count for this book")
-        return List(count) { Page(it, imageUrl = "$base/$it.jpg") }
+        return List(count) { Page(it, url = getChapterUrl(chapter), imageUrl = "$base/$it.jpg") }
     }
+
+    // The site's own viewer loads page images from the book page, so send that page as the referrer.
+    override fun getImageRequest(page: Page): Request = super.getImageRequest(page).newBuilder()
+        .header("Referer", page.url)
+        .build()
 
     override fun getMangaUrl(manga: SManga): String = "$baseUrl/?${manga.url}"
 
@@ -297,6 +321,7 @@ abstract class ComicBookPlus : KeiSource() {
 
     companion object {
         private const val PAGE_SIZE = 30
+        private const val FEED_HALF = 25
 
         private val CID = Regex("""cid=(\d+)""")
         private val DLID = Regex("""dlid=(\d+)""")
