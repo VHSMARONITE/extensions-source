@@ -235,7 +235,7 @@ object ZipStore {
         return x.size.compareTo(y.size)
     }
 
-    /** A short description of what a saved file actually is, for error messages. */
+        /** A short description of what a saved file actually is, for error messages. */
     fun describe(file: File): String {
         val head = header(file)
         val kind = when {
@@ -244,8 +244,8 @@ object ZipStore {
             head.startsWith("7z") -> "7z archive"
             head.startsWith("%PDF") -> "PDF"
             head.trimStart().startsWith("<") -> "web page: " + head.replace(WHITESPACE, " ").take(120)
-            else -> "unknown, starts with " + head.take(8).map { it.code }.joinToString(" ") { "%02x".format(it) 
-            }
+            else -> "unknown, starts with " + head.take(8).map { it.code }.joinToString(" ") { "%02x".format(it) }
+        }
         return "$kind, ${file.length()} bytes"
     }
 
