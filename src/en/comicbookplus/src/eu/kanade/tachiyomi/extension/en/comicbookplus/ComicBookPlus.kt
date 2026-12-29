@@ -15,12 +15,16 @@ import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.source.model.UpdateStrategy
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstance
+import keiyoushi.utils.parseAs
+import keiyoushi.utils.toJsonString
 import keiyoushi.utils.tryParseDate
+import keiyoushi.zip.dataRange
+import keiyoushi.zip.range
+import keiyoushi.zip.zipDirectory
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -28,10 +32,10 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.io.IOException
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Two kinds of entries, told apart by SManga.url:
@@ -42,12 +46,9 @@ import java.util.concurrent.ConcurrentHashMap
 @Source
 abstract class ComicBookPlus : KeiSource() {
 
-    // Site pages are limited to 3 requests a second; image hosts are not limited.
-    override fun OkHttpClient.Builder.configureClient() = rateLimit(3) { it.host == baseUrl.toHttpUrl().host }
-
-    private val limiter = Semaphore(3)
-    private val resolved = ConcurrentHashMap<String, SManga>()
-    private val covers = ConcurrentHashMap<String, String>()
+    // One site page per second at most; the download host is not limited.
+    override fun OkHttpClient.Builder.configureClient() = rateLimit(1) { it.host == baseUrl.toHttpUrl().host }
+        .addInterceptor(ZipInterceptor())
 
     override suspend fun getPopularMangaList(page: Int): MangasPage = feedPage("mostviewed", page)
 
@@ -69,57 +70,26 @@ abstract class ComicBookPlus : KeiSource() {
 
         val words = query.lowercase().split(' ').filter { it.isNotEmpty() }
         val matches = titles.filter { manga -> words.all { manga.title.lowercase().contains(it) } }
-        return withCovers(paginate(matches, page))
+        return paginate(matches, page)
     }
 
     // Flat book lists (latest, most viewed, ...): 50 books per page, page index is 0-based.
-    // Each book is resolved to the series it belongs to, so the app shows series, not single issues.
+    // One request per screen: books are shown as they are listed, each opening as a single chapter.
     private suspend fun feedPage(slug: String, page: Int): MangasPage {
-        // One site page holds 50 books; each app page takes half of it to keep the request count down.
-        val half = (page - 1) % 2
-        val document = client.get("$baseUrl/?cbplus=${slug}_l_s_${(page - 1) / 2}", Fetch.DOCUMENT).asJsoup()
+        val document = client.get("$baseUrl/?cbplus=${slug}_l_s_${page - 1}", Fetch.DOCUMENT).asJsoup()
         val books = document.select("a > img[alt^='Cover For ']").mapNotNull { img ->
             val id = DLID.find(img.parent()?.attr("href").orEmpty())?.groupValues?.get(1) ?: return@mapNotNull null
-            Triple(id, img.attr("alt").removePrefix("Cover For "), img.absUrl("src"))
-        }.distinctBy { it.first }.drop(half * FEED_HALF).take(FEED_HALF)
-
-        val entries = coroutineScope {
-            books.map { (id, title, thumbnail) ->
-                async {
-                    resolved[id] ?: limiter.withPermit {
-                        runCatching { resolveBook(id, title) }.getOrNull()?.also { resolved[id] = it }
-                            ?: SManga(url = "dlid=$id", title = title, thumbnailUrl = thumbnail)
-                    }
-                }
-            }.awaitAll()
+            SManga(
+                url = "dlid=$id",
+                title = img.attr("alt").removePrefix("Cover For "),
+                thumbnailUrl = img.absUrl("src"),
+            )
         }.distinctBy { it.url }
 
         // The page <title> ends with e.g. "1 of 30"
         val position = PAGE_OF.find(document.title())
-        val hasNextSitePage = position != null && position.groupValues[1].toInt() < position.groupValues[2].toInt()
-        return MangasPage(entries, half == 0 || hasNextSitePage)
-    }
-
-    // A book page names the series it belongs to in its "Title" row. A book filed straight under a
-    // section (one-offs) links to the section itself, so it stays a standalone entry.
-    private suspend fun resolveBook(id: String, listTitle: String): SManga {
-        val document = client.get("$baseUrl/?dlid=$id", Fetch.DOCUMENT).asJsoup()
-        val cover = document.meta("og:image")
-        val link = seriesLink(document)
-        val cid = link?.let { CID.find(it.attr("href"))?.groupValues?.get(1) }
-        return if (link == null || cid == null || SECTIONS.any { it.second == cid }) {
-            SManga(url = "dlid=$id", title = listTitle, thumbnailUrl = cover)
-        } else {
-            SManga(url = "cid=$cid", title = link.text().ifBlank { listTitle }, thumbnailUrl = cover)
-        }
-    }
-
-    private fun seriesLink(document: Document): Element? {
-        val cell = document.select("td, th").firstOrNull { it.text().trim() == "Title" }
-            ?.parent()?.selectFirst("a[href*='cid=']")
-        if (cell != null) return cell
-        return document.select("li").firstOrNull { it.text().startsWith("Title ") }
-            ?.selectFirst("a[href*='cid=']")
+        val hasNext = position != null && position.groupValues[1].toInt() < position.groupValues[2].toInt()
+        return MangasPage(books, hasNext)
     }
 
     // Section pages (Comic Books, Pulp Magazines, ...) show one block per group. Each block lists its
@@ -159,31 +129,6 @@ abstract class ComicBookPlus : KeiSource() {
     private fun paginate(list: List<SManga>, page: Int): MangasPage {
         val from = (page - 1) * PAGE_SIZE
         return MangasPage(list.drop(from).take(PAGE_SIZE), list.size > from + PAGE_SIZE)
-    }
-
-    // Section pages only carry group artwork, so each title on the page fetches its own cover.
-    private suspend fun withCovers(result: MangasPage): MangasPage {
-        coroutineScope {
-            result.mangas.map { manga ->
-                async {
-                    val cached = covers[manga.url]
-                    if (cached != null) {
-                        manga.thumbnailUrl = cached
-                    } else {
-                        limiter.withPermit {
-                            runCatching {
-                                val document = client.get("$baseUrl/?${manga.url}", Fetch.DOCUMENT).asJsoup()
-                                document.meta("og:image")?.let {
-                                    covers[manga.url] = it
-                                    manga.thumbnailUrl = it
-                                }
-                            }
-                        }
-                    }
-                }
-            }.awaitAll()
-        }
-        return result
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
@@ -273,25 +218,44 @@ abstract class ComicBookPlus : KeiSource() {
         }
         .reversed()
 
-    // Page images live at <viewer>/<xx>/<hash>/<n>.jpg. The hash is exposed through og:image
-    // (…/<hash>/largethumb.jpg) and the cover is 0.jpg, so pages are 0-indexed.
+    // Donor accounts get a download link on every book page. The CBZ behind it is read in place
+    // with range requests, so only the pages actually viewed are transferred.
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val document = client.get("$baseUrl/?dlid=${chapter.url}", Fetch.DOCUMENT).asJsoup()
-        val image = document.meta("og:image")
-            ?: document.selectFirst("img[src*='/viewer/']")?.absUrl("src")
-            ?: error("Could not find the page images for this book")
-        val base = image.substringBeforeLast('/')
-        val blurb = document.meta("description").orEmpty()
-        val count = PAGE_COUNT.find(blurb)?.groupValues?.get(1)?.toInt()
-            ?: PAGE_OF_BOOK.findAll(document.text()).maxOfOrNull { it.groupValues[2].toInt() }
-            ?: error("Could not find the page count for this book")
-        return List(count) { Page(it, url = getChapterUrl(chapter), imageUrl = "$base/$it.jpg") }
+        val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
+        val link = document.selectFirst("a[href*='/dload/']")?.absUrl("href")
+            ?: throw IOException("No download link found. Log in with a donor account: open this source in WebView and sign in.")
+        val directory = try {
+            client.zipDirectory(link)
+        } catch (e: IOException) {
+            throw IOException("Could not read the download (${e.message}). Make sure you are logged in as a donor.")
+        }
+        return directory.entries
+            .filter { entry -> IMAGE_EXTENSIONS.any { entry.name.lowercase().endsWith(it) } }
+            .sortedWith { a, b -> naturalCompare(a.name, b.name) }
+            .mapIndexed { index, entry ->
+                val image = ZipImage(entry.name, entry.localHeaderOffset, entry.compressedSize, entry.method, entry.localHeaderAllowance)
+                Page(index, imageUrl = "$link#${image.toJsonString()}")
+            }
     }
 
-    // The site's own viewer loads page images from the book page, so send that page as the referrer.
-    override fun getImageRequest(page: Page): Request = super.getImageRequest(page).newBuilder()
-        .header("Referer", page.url)
-        .build()
+    // Mihon resumes a stopped download with a Range of its own unless the request already has one
+    override fun getImageRequest(page: Page): Request {
+        val request = super.getImageRequest(page)
+        val fragment = request.url.fragment?.takeIf { request.url.host == DOWNLOAD_HOST } ?: return request
+        return request.newBuilder().range(fragment.parseAs<ZipImage>().dataRange()).build()
+    }
+
+    private fun naturalCompare(a: String, b: String): Int {
+        val x = NUMBER_SPLIT.findAll(a.lowercase()).map { it.value }.toList()
+        val y = NUMBER_SPLIT.findAll(b.lowercase()).map { it.value }.toList()
+        for (i in 0 until minOf(x.size, y.size)) {
+            val p = x[i]
+            val q = y[i]
+            val c = if (p[0].isDigit() && q[0].isDigit()) p.toBigInteger().compareTo(q.toBigInteger()) else p.compareTo(q)
+            if (c != 0) return c
+        }
+        return x.size.compareTo(y.size)
+    }
 
     override fun getMangaUrl(manga: SManga): String = "$baseUrl/?${manga.url}"
 
@@ -321,15 +285,14 @@ abstract class ComicBookPlus : KeiSource() {
 
     companion object {
         private const val PAGE_SIZE = 30
-        private const val FEED_HALF = 25
+        private val IMAGE_EXTENSIONS = listOf(".jpg", ".jpeg", ".png", ".webp", ".gif")
+        private val NUMBER_SPLIT = Regex("""\d+|\D+""")
 
         private val CID = Regex("""cid=(\d+)""")
         private val DLID = Regex("""dlid=(\d+)""")
         private val PAGE_OF = Regex("""(\d+) of (\d+)\s*$""")
-        private val PAGE_OF_BOOK = Regex("""(\d+) of (\d+)""")
         private val COUNT_SUFFIX = Regex("""\s*\(\d+\)$""")
         private val PAGES_SUFFIX = Regex("""\s\d+ pages?$""")
-        private val PAGE_COUNT = Regex("""(\d+) pages?""")
         private val UPLOADED = Regex("""uploaded by .+? on (\w+ \d{1,2}, \d{4})""")
         private val DATE = Regex("""[A-Z][a-z]{2} \d{1,2}, \d{4}""")
         private val TITLE = Regex("""^(.*?)(?:\s\(([^()]*)\))?\s-\sComic Book Plus$""")
@@ -374,4 +337,18 @@ class SectionFilter : Filter.Select<String>("Section", SECTIONS.map { it.first }
 
 class ListFilter : Filter.Select<String>("Book list", LISTS.map { it.first }.toTypedArray()) {
     val slug: String get() = LISTS[state].second
+}
+
+const val DOWNLOAD_HOST = "box01.comicbookplus.com"
+
+// Image page inside a CBZ, carried in the page URL's fragment for ZipInterceptor
+@Serializable
+class ZipImage(
+    val name: String,
+    val offset: Long,
+    val compressedSize: Long,
+    val method: Int,
+    val localHeaderAllowance: Int,
+) {
+    fun dataRange() = dataRange(offset, compressedSize, localHeaderAllowance)
 }
