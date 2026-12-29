@@ -14,3 +14,8 @@ keiyoushi {
         baseUrl = "https://comicbookplus.com"
     }
 }
+
+dependencies {
+    // The archive reader the app ships for its local source
+    compileOnly("me.zhanghai.android.libarchive:library:1.1.7")
+}
